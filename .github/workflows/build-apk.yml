@@ -65,6 +65,7 @@ jobs:
           mkdir -p /tmp/apk/bundle
           unzip -q bin/*.apk -d /tmp/apk
           tar xzf /tmp/apk/lib/arm64-v8a/libpybundle.so -C /tmp/apk/bundle
+          chmod -R u+rwX /tmp/apk/bundle  # в архіві теки без права входу
           find /tmp/apk -name '*.so' ! -name libpybundle.so ! -path '*/chardet/*' \
             ! -name '*__mypyc.so' -exec file {} + > /tmp/libs.txt
           test -s /tmp/libs.txt
