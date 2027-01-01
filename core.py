@@ -6,6 +6,7 @@ import importlib
 import logging
 import types
 from collections import Counter
+from dataclasses import dataclass
 
 
 def import_pdfminer():
@@ -58,8 +59,21 @@ for _name in ("pypdf", "pdfminer"):
     logging.getLogger(_name).setLevel(logging.ERROR)
 
 
+NO_LEVEL = (999.0, 999.0)  # діапазон, у який не потрапить жоден шрифт
+MIN_SAMPLE_PAGES = 20  # на меншій вибірці заголовки коротких документів губляться
+
+
 class Cancelled(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Options:
+    """Параметри закладок. h1 та h2 — межі розміру шрифту (від, до); h1=None — автоматично."""
+    h1: tuple = None
+    h2: tuple = NO_LEVEL
+    sample_percent: int = 15
+    recreate: bool = False
 
 
 def check_stop(stop):
@@ -121,46 +135,53 @@ def join_numbers(blocks):
     return blocks
 
 
-def read_pages(path, total_pages, stop=None):
-    """Читає текст усіх сторінок: список сторінок -> блоків -> рядків (див. read_line)."""
+def sample_indices(total, percent):
+    """Індекси percent% сторінок, рівномірно по всій книзі (але не менше MIN_SAMPLE_PAGES)."""
+    count = min(total, max(MIN_SAMPLE_PAGES, -(-total * percent // 100)))
+    return [i * total // count for i in range(count)]
+
+
+def read_pages(path, total_pages, stop=None, indices=None):
+    """Читає текст сторінок (усіх або лише indices): сторінки -> блоки -> рядки (див. read_line)."""
     manager = PDFResourceManager()
     device = PDFPageAggregator(manager, laparams=LAParams(all_texts=True))
     interpreter = PDFPageInterpreter(manager, device)
     pages = []
+    numbers = range(total_pages) if indices is None else indices
     with open(path, "rb") as stream:
-        for number, page in enumerate(PDFPage.get_pages(stream), 1):
+        for done, (index, page) in enumerate(
+                zip(numbers, PDFPage.get_pages(stream, pagenos=indices)), 1):
             check_stop(stop)
-            if number > total_pages:
-                break
             try:
                 interpreter.process_page(page)
                 pages.append(join_numbers(list(iter_blocks(device.get_result()))))
             except Exception as exc:
-                print(f"  не вдалося прочитати текст (p.{number}): {exc}")
+                print(f"  не вдалося прочитати текст (p.{index + 1}): {exc}")
                 pages.append([])
-            if number % 25 == 0:
-                print(f"  прочитано сторінок: {number} з {total_pages}")
+            if done % 25 == 0:
+                print(f"  прочитано сторінок: {done} з {len(numbers)}")
     return pages
 
 
-def detect_heading_sizes(pages, sample_pages=40):
-    """
-    Аналізує сторінки і повертає (h1_min, h1_max, h2_min, h2_max).
-    """
+def count_sizes(pages):
+    """Повертає (кількість символів, кількість сторінок) для кожного розміру шрифту."""
     char_counts = Counter()
     page_appearances = Counter()
-
-    # Беремо вибірку сторінок рівномірно по всій книзі
-    step = max(1, len(pages) // sample_pages)
-    sampled_indices = range(0, len(pages), step)
-
-    for page_idx in sampled_indices:
+    for blocks in pages:
         on_page = Counter()
-        for block in pages[page_idx]:
+        for block in blocks:
             for line in block:
                 on_page.update(line[2])
         char_counts.update(on_page)
         page_appearances.update(on_page.keys())
+    return char_counts, page_appearances
+
+
+def detect_heading_sizes(pages):
+    """
+    Аналізує вибірку сторінок і повертає (h1_min, h1_max, h2_min, h2_max).
+    """
+    char_counts, page_appearances = count_sizes(pages)
 
     if not char_counts:
         return (12.0, 14.0, 9.5, 11.9)
@@ -177,7 +198,7 @@ def detect_heading_sizes(pages, sample_pages=40):
     candidates.sort(reverse=True)
 
     # Відсіюємо гігантські шрифти обкладинки, які зустрічаються лише на 1 сторінці (якщо книга велика)
-    if len(sampled_indices) > 5:
+    if len(pages) > 5:
         regular_candidates = [sz for sz in candidates if page_appearances.get(sz, 0) >= 2]
         if regular_candidates:
             candidates = regular_candidates
@@ -192,10 +213,56 @@ def detect_heading_sizes(pages, sample_pages=40):
         h2_guess = round(((body_size + h1_sz) / 2) * 2) / 2
         if h2_guess > body_size + 0.4:
             return (h1_sz - 0.3, h1_sz + 1.5, h2_guess - 0.2, h1_sz - 0.31)
-        return (h1_sz - 0.3, h1_sz + 1.5, 999.0, 999.0)  # Тільки H1
+        return (h1_sz - 0.3, h1_sz + 1.5, *NO_LEVEL)  # Тільки H1
     else:
         # Якщо весь текст одного розміру
         return (body_size + 1.5, body_size + 4.0, body_size + 0.5, body_size + 1.49)
+
+
+def analyze_fonts(path, percent, stop=None):
+    """Визначає розміри шрифтів за percent% сторінок.
+
+    Повертає (прочитано сторінок, усього, розміри, h1, h2). Розміри — від найбільшого до
+    основного тексту: словники size, share (% символів), pages, example, body.
+    """
+    with open(path, "rb") as stream:
+        total = len(PdfReader(stream).pages)
+    indices = sample_indices(total, percent) if total else []
+    pages = read_pages(path, total, stop, indices) if indices else []
+    char_counts, page_appearances = count_sizes(pages)
+    if not char_counts:
+        raise ValueError("на вибраних сторінках немає тексту (можливо, це скан)")
+
+    examples = {}
+    for blocks in pages:
+        for block in blocks:
+            for size, text, *_ in block:
+                if len(text) >= 2:
+                    examples.setdefault(size, text)
+    body = char_counts.most_common(1)[0][0]
+    chars = sum(char_counts.values())
+    sizes = [
+        {"size": size, "share": 100 * char_counts[size] / chars, "pages": page_appearances[size],
+         "example": examples.get(size, ""), "body": size == body}
+        for size in sorted(char_counts, reverse=True) if size >= body]
+    h1_min, h1_max, h2_min, h2_max = detect_heading_sizes(pages)
+    return len(pages), total, sizes, (h1_min, h1_max), (h2_min, h2_max)
+
+
+def count_bookmarks(path):
+    """Швидко рахує закладки, не читаючи сторінок."""
+    with open(path, "rb") as stream:
+        outlines = PdfReader(stream).trailer["/Root"].get_object().get("/Outlines")
+        queue = [outlines.get_object().get("/First")] if outlines is not None else []
+        seen = set()
+        while queue:
+            ref = queue.pop()
+            if ref is None or ref.get_object() is None or ref.idnum in seen:
+                continue
+            seen.add(ref.idnum)
+            item = ref.get_object()
+            queue += [item.raw_get(key) for key in ("/First", "/Next") if key in item]
+        return len(seen)
 
 
 def read_toc(reader):
@@ -229,10 +296,16 @@ def write_toc(writer, toc):
         parents.append(item)
 
 
-def find_headings(pages, h1_level):
-    """Шукає заголовки за розміром шрифту: [рівень, назва, номер сторінки у файлі]."""
-    h1_min, h1_max, h2_min, h2_max = detect_heading_sizes(pages)
-    print(f"  auto font thresholds -> H1: [{h1_min}..{h1_max}], H2: [{h2_min}..{h2_max}]")
+def find_headings(pages, options):
+    """Шукає заголовки за розміром шрифту: [рівень 1 або 2, назва, номер сторінки у файлі]."""
+    if options.h1 is None:
+        sample = [pages[i] for i in sample_indices(len(pages), options.sample_percent)]
+        h1_min, h1_max, h2_min, h2_max = detect_heading_sizes(sample)
+        mode = f"auto ({len(sample)} з {len(pages)} стор.)"
+    else:
+        (h1_min, h1_max), (h2_min, h2_max) = options.h1, options.h2
+        mode = "manual"
+    print(f"  {mode} font thresholds -> H1: [{h1_min}..{h1_max}], H2: [{h2_min}..{h2_max}]")
 
     toc = []
     has_h1 = False
@@ -244,10 +317,10 @@ def find_headings(pages, h1_level):
                 if len(text) < 2:
                     continue
                 if h1_min <= avg_size <= h1_max:
-                    level = h1_level
+                    level = 1
                     has_h1 = True
                 elif has_h1 and h2_min <= avg_size <= h2_max:
-                    level = h1_level + 1
+                    level = 2
                 else:
                     current = None
                     continue
@@ -259,7 +332,7 @@ def find_headings(pages, h1_level):
     return toc
 
 
-def build_bookmarks_auto(files, merged_pdf, stop=None):
+def build_bookmarks_auto(files, merged_pdf, stop=None, options=Options()):
     writer = PdfWriter()
     toc = []
 
@@ -273,25 +346,29 @@ def build_bookmarks_auto(files, merged_pdf, stop=None):
         page_offset = len(writer.pages)
 
         file_toc = read_toc(reader)
-        # Файл уже оброблено: назва є єдиним коренем, вдруге не додаємо
-        if title_str and [title for lvl, title, _ in file_toc if lvl == 1] == [title_str]:
-            title_str = ""
+        headings = []
+        if options.recreate or not file_toc:
+            headings = find_headings(read_pages(pdf_path, total_pages, stop), options)
+        if file_toc and not headings:
+            if options.recreate:
+                print("  заголовків не знайдено, наявні закладки збережено")
+            else:
+                print("  bookmarks exist, copying...")
+            # Файл уже оброблено: назва є єдиним коренем, вдруге не додаємо
+            if [title for lvl, title, _ in file_toc if lvl == 1] == [title_str]:
+                title_str = ""
+        else:
+            file_toc = headings
+            for level, title, num in headings:
+                mark = "  ★" if level == 1 else "    •"
+                print(f"{mark} {title} (p.{page_offset + num})")
+
         if title_str:
             toc.append([1, title_str, page_offset + 1])
         base_shift = 1 if title_str else 0
-
-        if file_toc:
-            print("  bookmarks exist, copying...")
-            file_toc = [[lvl + base_shift, title, num] for lvl, title, num in file_toc]
-        else:
-            file_toc = find_headings(read_pages(pdf_path, total_pages, stop), 1 + base_shift)
-            for level, title, num in file_toc:
-                mark = "  ★" if level == 1 + base_shift else "    •"
-                print(f"{mark} {title} (p.{page_offset + num})")
-
         for level, title, num in file_toc:
             # -1 — закладка без сторінки; зсув вказав би на чужий файл
-            toc.append([level, title, page_offset + num if num > 0 else -1])
+            toc.append([level + base_shift, title, page_offset + num if num > 0 else -1])
 
         writer.append(reader, import_outline=False)
 
@@ -326,14 +403,14 @@ def file_title(path):
     return os.path.splitext(os.path.basename(path))[0]
 
 
-def process_file(path, stop=None):
+def process_file(path, stop=None, options=Options()):
     bn = os.path.basename(path)
     print(f"*** processing {bn} ***")
-    build_bookmarks_auto([(path, file_title(path), 1, 5, 12)], path, stop)
+    build_bookmarks_auto([(path, file_title(path), 1, 5, 12)], path, stop, options)
     print("***********************\n")
 
 
-def merge_files(paths, output, stop=None, on_file=None):
+def merge_files(paths, output, stop=None, on_file=None, options=Options()):
     """Об'єднує PDF у заданому порядку. За помилки чи зупинки output не змінюється."""
     def entries():
         for number, path in enumerate(paths, 1):
@@ -342,7 +419,7 @@ def merge_files(paths, output, stop=None, on_file=None):
                 on_file(number, path)
             yield path, file_title(path), 1, 5, 12
 
-    build_bookmarks_auto(entries(), output, stop)
+    build_bookmarks_auto(entries(), output, stop, options)
 
 
 def file_size_mb(path):

@@ -1,4 +1,5 @@
 """Вікно програми на Kivy. Обробка PDF — у core.py."""
+import json
 import os
 import queue
 import threading
@@ -99,7 +100,122 @@ KV = """
             font_size: "12sp"
             color: .42, .45, .50, 1
             shorten: True
-            shorten_from: "left"
+            shorten_from: "center"
+    Dark:
+        size_hint_x: None
+        width: dp(84)
+        text: root.bookmarks
+        font_size: "12sp"
+        halign: "right"
+        color: (.10, .52, .25, 1) if root.has_bookmarks else (.55, .58, .62, 1)
+
+<SizeField@BoxLayout>:
+    label: ""
+    low: low
+    high: high
+    size_hint_y: None
+    height: dp(48)
+    spacing: dp(6)
+    Label:
+        text: root.label
+        text_size: self.size
+        valign: "middle"
+    Field:
+        id: low
+        size_hint_x: .6
+        input_filter: "float"
+        hint_text: "від"
+    Field:
+        id: high
+        size_hint_x: .6
+        input_filter: "float"
+        hint_text: "до"
+
+<FontRow>:
+    size_hint_y: None
+    height: dp(52)
+    spacing: dp(6)
+    Label:
+        text: root.text
+        font_size: "13sp"
+        text_size: self.size
+        valign: "middle"
+        shorten: True
+        shorten_from: "right"
+    Btn:
+        size_hint: None, None
+        size: dp(44), dp(44)
+        text: "1"
+        on_release: root.popup.assign(1, root.size_pt)
+    Btn:
+        size_hint: None, None
+        size: dp(44), dp(44)
+        text: "2"
+        on_release: root.popup.assign(2, root.size_pt)
+
+<OptionsPopup>:
+    title: "Параметри закладок"
+    size_hint: .95, .95
+    BoxLayout:
+        orientation: "vertical"
+        spacing: dp(6)
+        Btn:
+            text: "Наявні закладки: створювати заново" if root.recreate else "Наявні закладки: не змінювати"
+            on_release: root.recreate = not root.recreate
+        Btn:
+            text: "Розміри шрифту: вручну" if root.manual else "Розміри шрифту: автоматично"
+            on_release: root.manual = not root.manual
+        SizeField:
+            id: h1
+            label: "Рівень 1, pt"
+            disabled: not root.manual
+        SizeField:
+            id: h2
+            label: "Рівень 2, pt"
+            disabled: not root.manual
+        BoxLayout:
+            size_hint_y: None
+            height: dp(48)
+            spacing: dp(6)
+            Label:
+                text: "Вибірка сторінок, %"
+                text_size: self.size
+                valign: "middle"
+            Field:
+                id: percent
+                size_hint_x: .4
+                input_filter: "int"
+        Btn:
+            text: "Зупинити" if app.busy else ("Визначити розміри за файлом" if root.sample_path else "Щоб визначити розміри, позначте файл")
+            disabled: app.stopping if app.busy else not root.sample_path
+            on_release: app.request_stop() if app.busy else root.detect()
+        Label:
+            text: root.info
+            font_size: "13sp"
+            size_hint_y: None
+            text_size: self.width, None
+            height: self.texture_size[1]
+        RecycleView:
+            id: fonts
+            viewclass: "FontRow"
+            bar_width: dp(5)
+            RecycleBoxLayout:
+                default_size: None, dp(52)
+                default_size_hint: 1, None
+                size_hint_y: None
+                height: self.minimum_height
+                orientation: "vertical"
+        BoxLayout:
+            size_hint_y: None
+            height: dp(48)
+            spacing: dp(6)
+            Btn:
+                text: "Скасувати"
+                on_release: root.dismiss()
+            Btn:
+                text: "Зберегти"
+                disabled: app.busy
+                on_release: root.save()
 
 <DirRow>:
     size_hint_y: None
@@ -264,6 +380,10 @@ BoxLayout:
             text: "Зняти всі" if app.marked and len(app.marked) == len(app.rows) else "Позначити все"
             disabled: app.busy or not app.rows
             on_release: app.toggle_all()
+        Btn:
+            text: "Параметри"
+            disabled: app.busy
+            on_release: app.edit_options()
     RecycleView:
         size_hint_y: 3
         viewclass: "FileRow"
@@ -317,6 +437,8 @@ class FileRow(RecycleDataViewBehavior, ButtonBehavior, BoxLayout):
     title = StringProperty()
     subtitle = StringProperty()
     badge = StringProperty()
+    bookmarks = StringProperty()
+    has_bookmarks = BooleanProperty(False)
 
     def on_release(self):
         App.get_running_app().toggle(self.path)
@@ -385,6 +507,110 @@ class SavePopup(Popup):
         self.on_save(os.path.join(self.folder, name))
 
 
+class FontRow(RecycleDataViewBehavior, BoxLayout):
+    text = StringProperty()
+    size_pt = NumericProperty()
+    popup = ObjectProperty(None, allownone=True)
+
+
+def parse_range(field, name):
+    """Межі розміру шрифту з двох полів; None, якщо обидва порожні."""
+    low, high = field.low.text.strip(), field.high.text.strip()
+    if not low and not high:
+        return None
+    try:
+        # Одна заповнена межа означає точний розмір
+        result = (float(low or high), float(high or low))
+    except ValueError:
+        raise ValueError(f"{name}: введіть числа") from None
+    if not 0 < result[0] <= result[1]:
+        raise ValueError(f"{name}: «від» має бути більше нуля й не більше за «до»")
+    return result
+
+
+def format_range(limits):
+    low, high = limits
+    return f"{low:g} pt" if low == high else f"{low:g}–{high:g} pt"
+
+
+class OptionsPopup(Popup):
+    recreate = BooleanProperty(False)
+    manual = BooleanProperty(False)
+    sample_path = StringProperty()
+    info = StringProperty()
+
+    def __init__(self, options, last_sizes, on_save, on_detect, **kwargs):
+        super().__init__(**kwargs)
+        self.on_save = on_save
+        self.on_detect = on_detect
+        self.recreate = options.recreate
+        self.manual = options.h1 is not None
+        self.ids.percent.text = str(options.sample_percent)
+        self.set_ranges(*last_sizes)
+        if self.sample_path:
+            self.info = f"Файл: {os.path.basename(self.sample_path)}"
+
+    def set_ranges(self, h1, h2):
+        for field, limits in ((self.ids.h1, h1), (self.ids.h2, h2)):
+            empty = limits is None or tuple(limits) == core.NO_LEVEL
+            field.low.text, field.high.text = ("", "") if empty else (
+                f"{value:g}" for value in limits)
+
+    def percent(self):
+        text = self.ids.percent.text.strip()
+        if not text or not 1 <= int(text) <= 100:
+            raise ValueError("Вибірка сторінок: введіть число від 1 до 100")
+        return int(text)
+
+    def detect(self):
+        try:
+            percent = self.percent()
+        except ValueError as exc:
+            self.info = str(exc)
+            return
+        self.ids.fonts.data = []
+        self.info = "Читаю сторінки…"
+        self.on_detect(self, self.sample_path, percent)
+
+    def show_fonts(self, result):
+        read, total, sizes, h1, h2 = result
+        self.manual = True
+        self.set_ranges(h1, h2)
+        self.info = (
+            f"Прочитано {read} з {total} стор. Розміри для рівнів підставлено. "
+            "Щоб змінити, натисніть 1 або 2 біля потрібного шрифту.")
+        if len(sizes) == 1:
+            self.info = (f"Прочитано {read} з {total} стор. Шрифтів, більших за основний "
+                         "текст, не знайдено: підставлені розміри приблизні.")
+        self.ids.fonts.data = [
+            {"popup": self, "size_pt": font["size"],
+             "text": f"{font['size']:g} pt, стор.: {font['pages']}"
+                     + (", основний текст" if font["body"] else "") + f" · {font['example']}"}
+            for font in sizes]
+        self.ids.fonts.scroll_y = 1
+
+    def assign(self, level, size):
+        self.manual = True
+        field = self.ids.h1 if level == 1 else self.ids.h2
+        field.low.text = field.high.text = f"{size:g}"
+
+    def save(self):
+        try:
+            percent = self.percent()
+            h1 = parse_range(self.ids.h1, "Рівень 1")
+            h2 = parse_range(self.ids.h2, "Рівень 2")
+            if self.manual and h1 is None:
+                raise ValueError("Рівень 1: вкажіть розмір або виберіть автоматичний режим")
+        except ValueError as exc:
+            self.info = str(exc)
+            return
+        h2 = h2 or core.NO_LEVEL
+        self.dismiss()
+        self.on_save(core.Options(
+            h1=h1 if self.manual else None, h2=h2 if self.manual else core.NO_LEVEL,
+            sample_percent=percent, recreate=self.recreate), (h1, h2))
+
+
 class QueueWriter:
     """Перенаправляє print() з робочого потоку в чергу вікна."""
 
@@ -448,12 +674,18 @@ class PdfBookmarksApp(App):
     row_data = ListProperty()
     log_data = ListProperty()
     root_height = NumericProperty(600)
+    toc_options = ObjectProperty(core.Options())
 
     def build(self):
         self.events = queue.Queue()
         self.stop_event = threading.Event()
         self.log_tail = ""
         self.closing = False
+        self.bookmark_counts = {}  # шлях -> кількість закладок або -1, якщо файл не читається
+        self.scan_stop = threading.Event()
+        self.refresh_soon = Clock.create_trigger(self.refresh, 0.5)
+        self.last_sizes = (None, None)
+        self.load_options()
         self.folder = default_folder()
         Window.softinput_mode = "below_target"
         Window.bind(height=lambda _w, h: setattr(self, "root_height", h),
@@ -503,8 +735,100 @@ class PdfBookmarksApp(App):
         order = {path: str(number) for number, path in enumerate(self.marked, 1)}
         self.row_data = [
             {"path": path, "title": os.path.basename(path), "subtitle": f"{size} МБ · {folder}",
-             "badge": order.get(path, "")}
+             "badge": order.get(path, ""), "bookmarks": self.bookmark_text(path),
+             "has_bookmarks": self.bookmark_counts.get(path, 0) > 0}
             for path, folder, size in self.rows]
+
+    def bookmark_text(self, path):
+        count = self.bookmark_counts.get(path)
+        if count is None:
+            return "…"
+        if count < 0:
+            return "не читається"
+        return f"Закладок: {count}" if count else "Без закладок"
+
+    def scan_bookmarks(self):
+        """Рахує закладки у фоні: список доступний одразу, числа з'являються поступово."""
+        self.scan_stop.set()
+        self.scan_stop = threading.Event()
+        paths = [row[0] for row in self.rows if row[0] not in self.bookmark_counts]
+        if paths:
+            threading.Thread(
+                target=self.scan_worker, args=(paths, self.scan_stop), daemon=True).start()
+
+    def scan_worker(self, paths, stop):
+        for path in paths:
+            if stop.is_set():
+                return
+            try:
+                count = core.count_bookmarks(path)
+            except Exception:  # пошкоджений або зашифрований файл
+                count = -1
+            self.events.put(("bookmarks", (stop, path, count)))
+
+    # --- Параметри закладок
+
+    def options_path(self):
+        return os.path.join(self.user_data_dir, "options.json")
+
+    def load_options(self):
+        try:
+            with open(self.options_path(), encoding="utf-8") as stream:
+                data = json.load(stream)
+            h1, h2 = (tuple(map(float, x)) if x else None for x in (data["h1"], data["h2"]))
+            self.last_sizes = (h1, h2)
+            self.toc_options = core.Options(
+                h1=h1 if data["manual"] else None,
+                h2=h2 if data["manual"] and h2 else core.NO_LEVEL,
+                sample_percent=int(data["percent"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # першого запуску файлу ще немає
+
+    def save_options(self, options, sizes):
+        self.toc_options = options
+        self.last_sizes = sizes
+        # recreate навмисно не зберігаємо: після перезапуску наявні закладки знову захищені
+        data = {"manual": options.h1 is not None, "h1": sizes[0], "h2": sizes[1],
+                "percent": options.sample_percent}
+        try:
+            with open(self.options_path(), "w", encoding="utf-8") as stream:
+                json.dump(data, stream)
+        except OSError as exc:
+            self.show("Помилка", f"Не вдалося зберегти параметри: {exc}")
+
+    def edit_options(self):
+        popup = OptionsPopup(
+            self.toc_options, self.last_sizes, self.save_options, self.detect_fonts,
+            sample_path=self.marked[0] if self.marked else "")
+        # Закрите вікно не має лишати по собі визначення шрифтів
+        popup.bind(on_dismiss=lambda *_args: self.busy and self.request_stop())
+        popup.open()
+
+    def detect_fonts(self, popup, path, percent):
+        self.start(self.fonts_worker, popup, path, percent)
+
+    def fonts_worker(self, popup, path, percent):
+        result = None
+        with redirect_stdout(QueueWriter(self.events)):
+            try:
+                result = core.analyze_fonts(path, percent, self.stop_event)
+                message = "Розміри шрифтів визначено"
+            except core.Cancelled:
+                message = "Зупинено"
+            except Exception as exc:
+                message = f"Не вдалося визначити розміри: {exc}"
+        self.events.put(("fonts", (popup, result, message)))
+
+    def describe_options(self):
+        if self.toc_options.h1 is None:
+            sizes = f"автоматично, за {self.toc_options.sample_percent}% сторінок"
+        else:
+            sizes = f"рівень 1: {format_range(self.toc_options.h1)}"
+            if self.toc_options.h2 != core.NO_LEVEL:
+                sizes += f", рівень 2: {format_range(self.toc_options.h2)}"
+        existing = ("буде створено заново, старі зникнуть" if self.toc_options.recreate
+                    else "залишаться без змін")
+        return f"Розміри шрифту: {sizes}.\nНаявні закладки: {existing}."
 
     def toggle(self, path):
         if self.busy:
@@ -532,6 +856,7 @@ class PdfBookmarksApp(App):
     # --- Робочі потоки
 
     def start(self, target, *args):
+        self.scan_stop.set()
         self.stop_event.clear()
         self.stopping = False
         self.busy = True
@@ -567,7 +892,7 @@ class PdfBookmarksApp(App):
         self.show(
             "Підтвердження",
             f"Файлів: {len(files)}.\nЗакладки буде записано в самі файли, "
-            "оригінали буде перезаписано.",
+            f"оригінали буде перезаписано.\n\n{self.describe_options()}",
             lambda: self.start(self.process_worker, files))
 
     def process_worker(self, files):
@@ -578,8 +903,9 @@ class PdfBookmarksApp(App):
                 if self.stop_event.is_set():
                     break
                 self.events.put(("status", f"Обробка {number} з {len(files)}…"))
+                self.events.put(("changed", path))
                 try:
-                    core.process_file(path, self.stop_event)
+                    core.process_file(path, self.stop_event, self.toc_options)
                     done += 1
                 except core.Cancelled:
                     print("  зупинено, файл не змінено")
@@ -619,7 +945,7 @@ class PdfBookmarksApp(App):
 
         with redirect_stdout(QueueWriter(self.events)):
             try:
-                core.merge_files(files, output, self.stop_event, on_file)
+                core.merge_files(files, output, self.stop_event, on_file, self.toc_options)
                 result = f"Готово. Об'єднано файлів: {len(files)}, збережено {output}"
             except core.Cancelled:
                 result = "Зупинено. Об'єднаний файл не створено"
@@ -642,7 +968,22 @@ class PdfBookmarksApp(App):
             elif kind == "status":
                 if not self.stopping:
                     self.status = value
+            elif kind == "bookmarks":
+                stop, path, count = value
+                if not stop.is_set():
+                    self.bookmark_counts[path] = count
+                    self.refresh_soon()
+            elif kind == "changed":
+                self.bookmark_counts.pop(value, None)
+                self.refresh_soon()
+            elif kind == "fonts":
+                popup, result, message = value
+                self.finish(message)
+                popup.info = message
+                if result:
+                    popup.show_fonts(result)
             elif kind == "found":
+                self.bookmark_counts.clear()
                 self.show_found(value)
                 self.finish(f"Знайдено PDF: {len(value)}. Номер — порядок об'єднання")
             else:
@@ -666,6 +1007,8 @@ class PdfBookmarksApp(App):
         Window.allow_screensaver = True
         if self.closing:
             self.stop()
+        else:
+            self.scan_bookmarks()
 
     def add_log(self, text):
         # У шрифті Roboto немає символу ★
