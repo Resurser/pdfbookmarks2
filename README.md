@@ -1,6 +1,6 @@
 # Закладки PDF
 
-Програма для Android: шукає PDF, додає закладки за розміром шрифту й об'єднує файли.
+Програма для Android і Windows 10/11 (64-біт): шукає PDF, додає закладки за розміром шрифту й об'єднує файли.
 
 У списку видно, скільки закладок має кожен файл. У «Параметрах» можна:
 
@@ -12,6 +12,7 @@
 
 - `core.py` — обробка PDF, `main.py` — вікно на Kivy
 - APK: **Actions → Build APK → останній запуск → Artifacts → pdfbookmarks-apk**
+- EXE: **Actions → Build Windows EXE → останній запуск → Artifacts → pdfbookmarks-windows**
 - Запуск на комп'ютері: `pip install -r requirements.txt && python main.py`
 - Тести: `python -m unittest discover -s tests`
 

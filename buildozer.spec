@@ -2,7 +2,7 @@
 title = Закладки PDF
 package.name = pdfbookmarks
 package.domain = org.pdftools
-version = 1.1.0
+version = 1.2.0
 
 source.dir = .
 source.include_exts = py

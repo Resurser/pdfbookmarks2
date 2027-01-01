@@ -2,23 +2,39 @@
 import json
 import os
 import queue
+import sys
 import threading
 from contextlib import redirect_stdout
 
-from kivy.app import App
-from kivy.clock import Clock
-from kivy.core.window import Window
-from kivy.factory import Factory
-from kivy.lang import Builder
-from kivy.properties import (
-    BooleanProperty, ListProperty, NumericProperty, ObjectProperty, StringProperty)
-from kivy.uix.behaviors import ButtonBehavior
-from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.popup import Popup
-from kivy.uix.recycleview.views import RecycleDataViewBehavior
+if getattr(sys, "frozen", False):
+    # У зібраному .exe немає консолі, тож писати туди нікуди
+    os.environ.setdefault("KIVY_NO_CONSOLELOG", "1")
+if sys.platform == "win32":
+    # Малювання через DirectX: працює і там, де драйвер не має OpenGL 2
+    os.environ.setdefault("KIVY_GL_BACKEND", "angle_sdl2")
+
+from kivy.config import Config
 from kivy.utils import platform
 
-import core
+if platform != "android":
+    Config.set("graphics", "width", "900")
+    Config.set("graphics", "height", "680")
+    Config.set("graphics", "window_state", "maximized")
+    Config.set("input", "mouse", "mouse,disable_multitouch")  # без червоних крапок
+
+from kivy.app import App  # noqa: E402
+from kivy.clock import Clock  # noqa: E402
+from kivy.core.window import Window  # noqa: E402
+from kivy.factory import Factory  # noqa: E402
+from kivy.lang import Builder  # noqa: E402
+from kivy.properties import (  # noqa: E402
+    BooleanProperty, ListProperty, NumericProperty, ObjectProperty, StringProperty)
+from kivy.uix.behaviors import ButtonBehavior  # noqa: E402
+from kivy.uix.boxlayout import BoxLayout  # noqa: E402
+from kivy.uix.popup import Popup  # noqa: E402
+from kivy.uix.recycleview.views import RecycleDataViewBehavior  # noqa: E402
+
+import core  # noqa: E402
 
 ANDROID_STORAGE = "/storage/emulated/0"
 LOG_LINES = 500
@@ -236,7 +252,7 @@ KV = """
         Label:
             size_hint_y: None
             height: dp(40)
-            text: root.path
+            text: root.path or "Диски"
             text_size: self.width, None
             shorten: True
             shorten_from: "left"
@@ -262,6 +278,7 @@ KV = """
                 on_release: root.dismiss()
             Btn:
                 text: "Вибрати цю папку"
+                disabled: not root.path
                 on_release: root.choose()
 
 <MessagePopup>:
@@ -452,6 +469,17 @@ class DirRow(RecycleDataViewBehavior, Factory.Button):
         self.popup.open_dir(self.path)
 
 
+def windows_drives():
+    return os.listdrives() if sys.platform == "win32" else []
+
+
+def list_dirs(path):
+    with os.scandir(path) as entries:
+        return sorted(
+            (e.name for e in entries if not e.name.startswith(".") and e.is_dir()),
+            key=str.casefold)
+
+
 class FolderPopup(Popup):
     path = StringProperty()
     parent_dir = StringProperty()
@@ -462,15 +490,15 @@ class FolderPopup(Popup):
         self.open_dir(path if os.path.isdir(path) else default_folder())
 
     def open_dir(self, path):
+        drives = windows_drives() if not path else []
         try:
-            with os.scandir(path) as entries:
-                names = sorted(
-                    (e.name for e in entries if not e.name.startswith(".") and e.is_dir()),
-                    key=str.casefold)
+            names = drives or list_dirs(path)
         except OSError:
             return  # Android не дає читати теки над спільною пам'яттю
         self.path = path
-        self.parent_dir = os.path.dirname(path)
+        parent = os.path.dirname(path)
+        # Вище кореня диска у Windows — список дисків (порожній шлях)
+        self.parent_dir = "" if parent == path and windows_drives() else parent
         self.ids.dirs.data = [
             {"text": name, "path": os.path.join(path, name), "popup": self} for name in names]
         self.ids.dirs.scroll_y = 1
@@ -626,10 +654,17 @@ class QueueWriter:
 
 
 def default_folder():
-    for path in (ANDROID_STORAGE + "/Download", ANDROID_STORAGE):
+    home = os.path.expanduser("~")
+    for path in (ANDROID_STORAGE + "/Download", ANDROID_STORAGE, os.path.join(home, "Downloads")):
         if os.path.isdir(path):
             return path
-    return os.path.expanduser("~")
+    return home
+
+
+def error_text(path, exc):
+    if isinstance(exc, PermissionError):
+        exc = "немає доступу. Можливо, файл відкрито в іншій програмі"
+    return f"{os.path.basename(path)}: {exc}"
 
 
 def has_file_access():
@@ -683,11 +718,15 @@ class PdfBookmarksApp(App):
         self.closing = False
         self.bookmark_counts = {}  # шлях -> кількість закладок або -1, якщо файл не читається
         self.scan_stop = threading.Event()
+        self.scan_lock = threading.Lock()
         self.refresh_soon = Clock.create_trigger(self.refresh, 0.5)
         self.last_sizes = (None, None)
         self.load_options()
         self.folder = default_folder()
         Window.softinput_mode = "below_target"
+        icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
+        if os.path.exists(icon):  # в APK іконка окремо
+            self.icon = icon
         Window.bind(height=lambda _w, h: setattr(self, "root_height", h),
                     on_keyboard=self.on_key, on_request_close=self.on_close)
         self.root_height = Window.height
@@ -719,8 +758,8 @@ class PdfBookmarksApp(App):
         open_access_settings(self.check_access)
 
     def on_key(self, _window, key, *_args):
-        # Кнопка «Назад» не має обривати обробку
-        return key == 27 and self.busy
+        # «Назад» не має обривати обробку, а Esc на комп'ютері — закривати програму
+        return key == 27 and (self.busy or platform != "android")
 
     def on_close(self, *_args):
         if self.busy:
@@ -758,12 +797,13 @@ class PdfBookmarksApp(App):
 
     def scan_worker(self, paths, stop):
         for path in paths:
-            if stop.is_set():
-                return
-            try:
-                count = core.count_bookmarks(path)
-            except Exception:  # пошкоджений або зашифрований файл
-                count = -1
+            with self.scan_lock:
+                if stop.is_set():
+                    return
+                try:
+                    count = core.count_bookmarks(path)
+                except Exception:  # пошкоджений або зашифрований файл
+                    count = -1
             self.events.put(("bookmarks", (stop, path, count)))
 
     # --- Параметри закладок
@@ -861,7 +901,14 @@ class PdfBookmarksApp(App):
         self.stopping = False
         self.busy = True
         Window.allow_screensaver = False  # інакше екран згасне посеред довгої обробки
-        threading.Thread(target=target, args=args, daemon=True).start()
+
+        def run():
+            # Windows не дає перезаписати файл, який ще читає підрахунок закладок
+            with self.scan_lock:
+                pass
+            target(*args)
+
+        threading.Thread(target=run, daemon=True).start()
 
     def request_stop(self):
         self.stop_event.set()
@@ -911,7 +958,7 @@ class PdfBookmarksApp(App):
                     print("  зупинено, файл не змінено")
                     break
                 except Exception as exc:  # один пошкоджений файл не зупиняє решту
-                    errors.append(f"{os.path.basename(path)}: {exc}")
+                    errors.append(error_text(path, exc))
                     print(f"  ПОМИЛКА: {errors[-1]}")
         prefix = "Зупинено" if done + len(errors) < len(files) else "Готово"
         self.events.put(
@@ -951,7 +998,7 @@ class PdfBookmarksApp(App):
                 result = "Зупинено. Об'єднаний файл не створено"
             except Exception as exc:
                 result = "Помилка об'єднання, файл не створено"
-                errors.append(f"{os.path.basename(current)}: {exc}")
+                errors.append(error_text(current, exc))
                 print(f"  ПОМИЛКА: {errors[-1]}")
         self.events.put(("done", (result, errors)))
 

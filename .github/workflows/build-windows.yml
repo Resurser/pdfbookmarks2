@@ -1,0 +1,46 @@
+name: Build Windows EXE
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install packages
+        run: pip install "kivy[base]==2.3.1" pypdf==7.4.2 pdfminer.six==20260107 pyinstaller==6.22.3
+
+      - run: python -m unittest discover -s tests -v
+
+      - name: Build
+        run: pyinstaller --noconfirm windows.spec
+
+      # Запускаємо готовий .exe: помилка імпорту чи графіки видна лише так
+      - name: Start the EXE
+        run: python tests/smoke_windows.py dist/PdfBookmarks.exe
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-screenshot
+          path: smoke.png
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pdfbookmarks-windows
+          path: dist/PdfBookmarks.exe
+          if-no-files-found: error
