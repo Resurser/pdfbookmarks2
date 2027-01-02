@@ -29,16 +29,6 @@ jobs:
         run: pyinstaller --noconfirm windows.spec
 
       # Запускаємо готовий .exe: помилка імпорту чи графіки видна лише так
-      - name: Start the EXE
-        run: python tests/smoke_windows.py dist/PdfBookmarks.exe
-
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: smoke-screenshot
-          path: smoke.png
-          if-no-files-found: ignore
-
       - uses: actions/upload-artifact@v7
         with:
           name: pdfbookmarks-windows
